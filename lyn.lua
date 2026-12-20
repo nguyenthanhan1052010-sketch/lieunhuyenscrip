@@ -13,23 +13,6 @@ local targetParent = (gethui and gethui()) or CoreGui
 local oldGui = targetParent:FindFirstChild("LieuNhuYenGui_Pro")
 if oldGui then oldGui:Destroy() end
 
-pcall(function()
-    local oldNameCall
-    oldNameCall = hookmetamethod(game, "__namecall", function(self, ...)
-        local method = getnamecallmethod()
-        if method == "Kick" or method == "kick" then
-            return
-        end
-        return oldNameCall(self, ...)
-    end)
-end)
-
-pcall(function()
-    for _, conn in ipairs(getconnections(LocalPlayer.Idled)) do
-        conn:Disable()
-    end
-end)
-
 local ScriptActive = true
 local HitboxEnabled = false
 local EspEnabled = false
@@ -37,6 +20,7 @@ local AutoFireEnabled = false
 local SpinBotEnabled = false
 local SpeedEnabled = false
 local FlyEnabled = false
+local AimSkillEnabled = false
 local FixLagLevel = 0
 local MenuVisible = true
 
@@ -46,15 +30,179 @@ local NormalSpeed = 16
 local CustomSpeed = 50
 local SpinSpeed = 50
 local FlySpeed = 50
+local AimMaxDistance = 600
+local AimPrediction = 0.13
+
+local CachedAimPart = nil
+local CachedAimPos = nil
 
 local TOGGLE_HITBOX_KEY = Enum.KeyCode.G
 local TOGGLE_ESP_KEY = Enum.KeyCode.H
-local TOGGLE_AUTOFIRE_KEY = Enum.KeyCode.J
+local TOGGLE_AUTOFIRE_KEY = Enum.KeyCode.Quote
 local TOGGLE_SPIN_KEY = Enum.KeyCode.K
 local TOGGLE_SPEED_KEY = Enum.KeyCode.L
 local TOGGLE_FLY_KEY = Enum.KeyCode.M
 local TOGGLE_FIXLAG_KEY = Enum.KeyCode.N
+local TOGGLE_AIMSKILL_KEY = Enum.KeyCode.V
 local TOGGLE_GUI_KEY = Enum.KeyCode.Insert
+
+pcall(function()
+    for _, conn in ipairs(getconnections(LocalPlayer.Idled)) do
+        conn:Disable()
+    end
+end)
+
+local function isTarget(character)
+    if not character or not character:IsA("Model") then return false end
+    if LocalPlayer.Character and character == LocalPlayer.Character then return false end
+
+    local player = Players:GetPlayerFromCharacter(character)
+    if player then
+        if player.Team and LocalPlayer.Team and player.Team == LocalPlayer.Team then
+            return false
+        end
+    end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local head = character:FindFirstChild("Head") or character:FindFirstChild("head")
+
+    if humanoid and head and humanoid.Health > 0 then
+        return true
+    end
+    return false
+end
+
+local WallCheckParams = RaycastParams.new()
+WallCheckParams.FilterType = Enum.RaycastFilterType.Exclude
+WallCheckParams.IgnoreWater = true
+
+local function hasLineOfSight(origin, targetPart, targetChar)
+    local filter = {}
+    if LocalPlayer.Character then table.insert(filter, LocalPlayer.Character) end
+    if targetChar then table.insert(filter, targetChar) end
+    WallCheckParams.FilterDescendantsInstances = filter
+
+    local dir = targetPart.Position - origin
+    local result = Workspace:Raycast(origin, dir, WallCheckParams)
+    return result == nil
+end
+
+local function updateAimCache()
+    if not ScriptActive or not AimSkillEnabled then
+        CachedAimPart = nil
+        CachedAimPos = nil
+        return
+    end
+
+    local cam = Workspace.CurrentCamera
+    if not cam then
+        CachedAimPart = nil
+        CachedAimPos = nil
+        return
+    end
+
+    local myChar = LocalPlayer.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local origin = myRoot and (myRoot.Position + Vector3.new(0, 1.5, 0)) or cam.CFrame.Position
+    local screenCenter = Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5)
+
+    local bestPart = nil
+    local bestScore = math.huge
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character and isTarget(plr.Character) then
+            local targetPart = plr.Character:FindFirstChild("HumanoidRootPart") or plr.Character:FindFirstChild("Head")
+            if targetPart and targetPart:IsA("BasePart") then
+                local dist3D = (targetPart.Position - origin).Magnitude
+                if dist3D <= AimMaxDistance then
+                    local screenPos, onScreen = cam:WorldToViewportPoint(targetPart.Position)
+                    if onScreen and hasLineOfSight(origin, targetPart, plr.Character) then
+                        local screenDist = (Vector2.new(screenPos.X, screenPos.Y) - screenCenter).Magnitude
+                        if screenDist < bestScore then
+                            bestScore = screenDist
+                            bestPart = targetPart
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if bestPart then
+        local vel = bestPart.AssemblyLinearVelocity or bestPart.Velocity or Vector3.new(0, 0, 0)
+        CachedAimPart = bestPart
+        CachedAimPos = bestPart.Position + (vel * AimPrediction)
+    else
+        CachedAimPart = nil
+        CachedAimPos = nil
+    end
+end
+
+local unpackFn = table.unpack or unpack
+
+pcall(function()
+    if hookmetamethod and getnamecallmethod and checkcaller then
+        local oldNameCall
+        oldNameCall = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            if method == "Kick" or method == "kick" then
+                return
+            end
+
+            if ScriptActive and AimSkillEnabled and CachedAimPart and CachedAimPos and not checkcaller() then
+                if self == Workspace and (method == "Raycast" or method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRayWithWhitelist") then
+                    local args = { ... }
+                    if method == "Raycast" and typeof(args[1]) == "Vector3" and typeof(args[2]) == "Vector3" then
+                        if args[2].Magnitude > 20 then
+                            local origin = args[1]
+                            local dir = CachedAimPos - origin
+                            local length = math.max(args[2].Magnitude, dir.Magnitude + 10)
+                            args[2] = dir.Unit * length
+                            return oldNameCall(self, unpackFn(args))
+                        end
+                    elseif typeof(args[1]) == "Ray" and args[1].Direction.Magnitude > 20 then
+                        local origin = args[1].Origin
+                        local dir = CachedAimPos - origin
+                        local length = math.max(args[1].Direction.Magnitude, dir.Magnitude + 10)
+                        args[1] = Ray.new(origin, dir.Unit * length)
+                        return oldNameCall(self, unpackFn(args))
+                    end
+                end
+            end
+
+            return oldNameCall(self, ...)
+        end)
+    end
+end)
+
+pcall(function()
+    if hookmetamethod and checkcaller then
+        local oldIndex
+        oldIndex = hookmetamethod(game, "__index", function(self, key)
+            if ScriptActive and AimSkillEnabled and CachedAimPart and CachedAimPos and not checkcaller() and self == Mouse then
+                if key == "Hit" then
+                    local cam = Workspace.CurrentCamera
+                    local origin = cam and cam.CFrame.Position or (CachedAimPos - Vector3.new(0, 0, 1))
+                    local dir = (CachedAimPos - origin).Unit
+                    return CFrame.new(CachedAimPos, CachedAimPos + dir)
+                elseif key == "Target" then
+                    return CachedAimPart
+                elseif key == "UnitRay" then
+                    local cam = Workspace.CurrentCamera
+                    local origin = cam and cam.CFrame.Position or CachedAimPos
+                    return Ray.new(origin, (CachedAimPos - origin).Unit)
+                elseif key == "X" or key == "Y" then
+                    local cam = Workspace.CurrentCamera
+                    if cam then
+                        local sp = cam:WorldToScreenPoint(CachedAimPos)
+                        return key == "X" and sp.X or sp.Y
+                    end
+                end
+            end
+            return oldIndex(self, key)
+        end)
+    end
+end)
 
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "LieuNhuYenGui_Pro"
@@ -69,7 +217,7 @@ else
 end
 
 local MainFrame = Instance.new("Frame")
-MainFrame.Size = UDim2.new(0, 260, 0, 396)
+MainFrame.Size = UDim2.new(0, 260, 0, 430)
 MainFrame.Position = UDim2.new(0.5, -130, 0, 15)
 MainFrame.BackgroundColor3 = Color3.fromRGB(255, 192, 203)
 MainFrame.BackgroundTransparency = 0.15
@@ -145,15 +293,16 @@ end
 
 local HitboxButton = createRowButton("Hitbox [G]", 38)
 local EspButton = createRowButton("ESP [H]", 72)
-local AutoFireButton = createRowButton("Auto Fire [J]", 106)
+local AutoFireButton = createRowButton("Auto Fire [']", 106)
 local SpinButton = createRowButton("SpinBot [K]", 140)
 local SpeedButton = createRowButton("Speed [L]", 174)
-local FlyButton = createRowButton("Fly [M]", 208)
-local FixLagButton = createRowButton("Fix Lag: Off [N]", 242)
+local FlyButton = createRowButton("Fly + Noclip [M]", 208)
+local AimSkillButton = createRowButton("Aim Skill [V]", 242)
+local FixLagButton = createRowButton("Fix Lag: Off [N]", 276)
 
 local SpeedDisplayLabel = Instance.new("TextLabel")
 SpeedDisplayLabel.Size = UDim2.new(1, -20, 0, 18)
-SpeedDisplayLabel.Position = UDim2.new(0, 10, 0, 279)
+SpeedDisplayLabel.Position = UDim2.new(0, 10, 0, 313)
 SpeedDisplayLabel.Text = "Walk Speed: 50"
 SpeedDisplayLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
 SpeedDisplayLabel.TextSize = 11
@@ -163,16 +312,16 @@ SpeedDisplayLabel.TextXAlignment = Enum.TextXAlignment.Center
 SpeedDisplayLabel.ZIndex = 2
 SpeedDisplayLabel.Parent = MainFrame
 
-local SpeedDownButton = createRowButton("Speed -", 299)
+local SpeedDownButton = createRowButton("Speed -", 333)
 SpeedDownButton.Size = UDim2.new(0, 116, 0, 26)
 
-local SpeedUpButton = createRowButton("Speed +", 299)
+local SpeedUpButton = createRowButton("Speed +", 333)
 SpeedUpButton.Size = UDim2.new(0, 116, 0, 26)
-SpeedUpButton.Position = UDim2.new(0, 134, 0, 299)
+SpeedUpButton.Position = UDim2.new(0, 134, 0, 333)
 
 local FlySpeedDisplayLabel = Instance.new("TextLabel")
 FlySpeedDisplayLabel.Size = UDim2.new(1, -20, 0, 18)
-FlySpeedDisplayLabel.Position = UDim2.new(0, 10, 0, 331)
+FlySpeedDisplayLabel.Position = UDim2.new(0, 10, 0, 365)
 FlySpeedDisplayLabel.Text = "Fly Speed: 50"
 FlySpeedDisplayLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
 FlySpeedDisplayLabel.TextSize = 11
@@ -182,12 +331,12 @@ FlySpeedDisplayLabel.TextXAlignment = Enum.TextXAlignment.Center
 FlySpeedDisplayLabel.ZIndex = 2
 FlySpeedDisplayLabel.Parent = MainFrame
 
-local FlySpeedDownButton = createRowButton("Fly Speed -", 351)
+local FlySpeedDownButton = createRowButton("Fly Speed -", 385)
 FlySpeedDownButton.Size = UDim2.new(0, 116, 0, 26)
 
-local FlySpeedUpButton = createRowButton("Fly Speed +", 351)
+local FlySpeedUpButton = createRowButton("Fly Speed +", 385)
 FlySpeedUpButton.Size = UDim2.new(0, 116, 0, 26)
-FlySpeedUpButton.Position = UDim2.new(0, 134, 0, 351)
+FlySpeedUpButton.Position = UDim2.new(0, 134, 0, 385)
 
 local dragging, dragStart, startPos
 local connections = {}
@@ -240,6 +389,7 @@ local function updateUI()
     SpinButton.BackgroundColor3 = SpinBotEnabled and ON_COLOR or OFF_COLOR
     SpeedButton.BackgroundColor3 = SpeedEnabled and ON_COLOR or OFF_COLOR
     FlyButton.BackgroundColor3 = FlyEnabled and ON_COLOR or OFF_COLOR
+    AimSkillButton.BackgroundColor3 = AimSkillEnabled and ON_COLOR or OFF_COLOR
     FixLagButton.BackgroundColor3 = FIXLAG_COLORS[FixLagLevel] or OFF_COLOR
     FixLagButton.Text = FIXLAG_LABELS[FixLagLevel] or "Fix Lag: Off [N]"
     SpeedDisplayLabel.Text = "Walk Speed: " .. tostring(CustomSpeed)
@@ -297,10 +447,7 @@ local function applyFixLagToObject(obj, level)
                 saveProp(obj, "Parent", obj.Parent)
                 obj.Parent = nil
             end
-        elseif obj:IsA("BasePart") and not obj:IsA("MeshPart") then
-            saveProp(obj, "Material", obj.Material)
-            obj.Material = Enum.Material.SmoothPlastic
-        elseif obj:IsA("MeshPart") then
+        elseif obj:IsA("BasePart") then
             saveProp(obj, "Material", obj.Material)
             obj.Material = Enum.Material.SmoothPlastic
         end
@@ -345,7 +492,7 @@ local function applyFixLagToObject(obj, level)
             saveProp(obj, "Enabled", obj.Enabled)
             obj.Enabled = false
         elseif not isCharacterDescendant(obj) and (obj:IsA("SpecialMesh") or obj:IsA("UnionOperation")) then
-            if obj:GetAttribute("LieuHiddenVFX") == nil and (obj.Name:lower():find("vfx") or obj.Name:lower():find("effect") or obj.Name:lower():find("hitbox")) then
+            if obj:GetAttribute("LieuHiddenVFX") == nil and (obj.Name:lower():find("vfx") or obj.Name:lower():find("effect")) then
                 saveProp(obj, "Transparency", obj.Transparency)
                 obj.Transparency = 1
                 obj:SetAttribute("LieuHiddenVFX", true)
@@ -434,26 +581,6 @@ table.insert(connections, Workspace.DescendantAdded:Connect(function(obj)
     end)
 end))
 
-local function isTarget(character)
-    if not character or not character:IsA("Model") then return false end
-    if LocalPlayer.Character and character == LocalPlayer.Character then return false end
-
-    local player = Players:GetPlayerFromCharacter(character)
-    if player then
-        if player.Team and LocalPlayer.Team and player.Team == LocalPlayer.Team then
-            return false
-        end
-    end
-
-    local humanoid = character:FindFirstChildOfClass("Humanoid")
-    local head = character:FindFirstChild("Head") or character:FindFirstChild("head")
-
-    if humanoid and head and humanoid.Health > 0 then
-        return true
-    end
-    return false
-end
-
 local OriginalHeadProps = {}
 
 local function applyHitbox(character)
@@ -465,15 +592,17 @@ local function applyHitbox(character)
                 Transparency = head.Transparency,
                 BrickColor = head.BrickColor,
                 Material = head.Material,
-                CanCollide = head.CanCollide
+                CanCollide = head.CanCollide,
+                Massless = head.Massless
             }
         end
+        head.Massless = true
+        head.CanCollide = false
         if head.Size ~= HitboxSquareSize then
             head.Size = HitboxSquareSize
             head.Transparency = 0.7
             head.BrickColor = BrickColor.new("Really red")
             head.Material = Enum.Material.Neon
-            head.CanCollide = false
         end
     end
 end
@@ -488,12 +617,14 @@ local function resetHitbox(character)
             head.BrickColor = orig.BrickColor
             head.Material = orig.Material
             head.CanCollide = orig.CanCollide
+            head.Massless = orig.Massless
             OriginalHeadProps[head] = nil
         elseif head.Size == HitboxSquareSize then
             head.Size = NormalHeadSize
             head.Transparency = 0
             head.Material = Enum.Material.SmoothPlastic
             head.CanCollide = true
+            head.Massless = false
         end
     end
 end
@@ -524,6 +655,24 @@ local function forEachModel(callback)
 end
 
 local bv, bg
+local SavedCharCollide = {}
+
+local function restoreNoclip(char)
+    for part, origCollide in pairs(SavedCharCollide) do
+        if part and part.Parent then
+            part.CanCollide = origCollide
+        end
+    end
+    table.clear(SavedCharCollide)
+    if char then
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if root then root.CanCollide = true end
+        local head = char:FindFirstChild("Head")
+        if head then head.CanCollide = true end
+        local torso = char:FindFirstChild("Torso") or char:FindFirstChild("UpperTorso")
+        if torso then torso.CanCollide = true end
+    end
+end
 
 local function setupFlyForces(char)
     if not char then return end
@@ -551,6 +700,7 @@ end
 local function cleanupFlyForces(char)
     if bv then bv:Destroy() bv = nil end
     if bg then bg:Destroy() bg = nil end
+    restoreNoclip(char)
     if char then
         local hum = char:FindFirstChildOfClass("Humanoid")
         if hum then
@@ -571,6 +721,7 @@ local function toggleFly()
 end
 
 table.insert(connections, LocalPlayer.CharacterAdded:Connect(function(newChar)
+    table.clear(SavedCharCollide)
     local hum = newChar:WaitForChild("Humanoid", 5)
     local root = newChar:WaitForChild("HumanoidRootPart", 5)
     if not hum or not root then return end
@@ -635,12 +786,22 @@ local function toggleSpeed()
     end
 end
 
+local function toggleAimSkill()
+    AimSkillEnabled = not AimSkillEnabled
+    if not AimSkillEnabled then
+        CachedAimPart = nil
+        CachedAimPos = nil
+    end
+    updateUI()
+end
+
 HitboxButton.Activated:Connect(toggleHitbox)
 EspButton.Activated:Connect(toggleEsp)
 AutoFireButton.Activated:Connect(toggleAutoFire)
 SpinButton.Activated:Connect(toggleSpinBot)
 SpeedButton.Activated:Connect(toggleSpeed)
 FlyButton.Activated:Connect(toggleFly)
+AimSkillButton.Activated:Connect(toggleAimSkill)
 FixLagButton.Activated:Connect(cycleFixLag)
 
 SpeedUpButton.Activated:Connect(function()
@@ -675,7 +836,10 @@ local function unloadScript()
     SpinBotEnabled = false
     SpeedEnabled = false
     FlyEnabled = false
+    AimSkillEnabled = false
     FixLagLevel = 0
+    CachedAimPart = nil
+    CachedAimPos = nil
 
     restoreFixLag()
     cleanupFlyForces(LocalPlayer.Character)
@@ -712,6 +876,7 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, ga
     elseif input.KeyCode == TOGGLE_SPIN_KEY then toggleSpinBot()
     elseif input.KeyCode == TOGGLE_SPEED_KEY then toggleSpeed()
     elseif input.KeyCode == TOGGLE_FLY_KEY then toggleFly()
+    elseif input.KeyCode == TOGGLE_AIMSKILL_KEY then toggleAimSkill()
     elseif input.KeyCode == TOGGLE_FIXLAG_KEY then cycleFixLag()
     elseif input.KeyCode == TOGGLE_GUI_KEY then
         MenuVisible = not MenuVisible
@@ -754,9 +919,28 @@ task.spawn(function()
     end
 end)
 
+table.insert(connections, RunService.Stepped:Connect(function()
+    if not ScriptActive or not FlyEnabled then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then
+            if SavedCharCollide[part] == nil then
+                SavedCharCollide[part] = part.CanCollide
+            end
+            if part.CanCollide then
+                part.CanCollide = false
+            end
+        end
+    end
+end))
+
 table.insert(connections, RunService.RenderStepped:Connect(function(dt)
     if not ScriptActive then return end
     Camera = Workspace.CurrentCamera
+    updateAimCache()
+
     local char = LocalPlayer.Character
     if not char then return end
 
